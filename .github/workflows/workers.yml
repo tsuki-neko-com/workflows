@@ -28,10 +28,24 @@ on:
         type: string
         required: false
         default: ""
+      pawpeline-profile:
+        description: "Self-hosted runner profile label for pawpeline. An empty string runs jobs on ubuntu-latest"
+        type: string
+        required: false
+        default: ""
+      timeout-minutes:
+        description: "Job timeout in minutes for verify and deploy"
+        type: number
+        required: false
+        default: 360
+      queue-limit-minutes:
+        description: "Maximum minutes to wait for a self-hosted runner before cancelling the run. Keep this at 55 or less because the guard job times out at 60 minutes"
+        type: number
+        required: false
+        default: 15
 
-permissions:
-  contents: read
-  packages: read
+# caller が actions: write を持たない場合でも startup_failure にしないため、
+# workflow レベルの permissions は置かず、verify / deploy にのみ権限を宣言する。
 
 concurrency:
   # 再利用ワークフロー内の github.workflow は caller の名前を指すため、1 つの caller が
@@ -42,7 +56,11 @@ concurrency:
 
 jobs:
   verify:
-    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    runs-on: ${{ inputs.pawpeline-profile != '' && fromJSON(format('["self-hosted","{0}"]', inputs.pawpeline-profile)) || 'ubuntu-latest' }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
@@ -74,6 +92,44 @@ jobs:
         working-directory: ${{ inputs.working-directory }}
         run: npm run ci
 
+  verify-queue-guard:
+    # actions: write をここに書くと、未指定の caller で run 全体が startup_failure になるため、
+    # guard は caller の権限を継承する。
+    if: inputs.pawpeline-profile != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Fail when no runner picks up the job
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          TARGET_JOB: verify
+          QUEUE_LIMIT_MINUTES: ${{ inputs.queue-limit-minutes }}
+        run: |
+          while true; do
+            # reusable workflow 経由のジョブ名は "<caller job> / <TARGET_JOB>" になる。
+            state="$(gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs?per_page=100" \
+              | jq -r --arg job "$TARGET_JOB" '
+                  [.jobs[] | select(.name == $job or (.name | endswith(" / " + $job))) | .status]
+                  | if length > 0 and all(. == "in_progress" or . == "completed") then "started" else "waiting" end
+                ')" || state=""
+            if [[ "$state" == started ]]; then
+              exit 0
+            fi
+            (( SECONDS < QUEUE_LIMIT_MINUTES * 60 )) || break
+            sleep 15
+          done
+          message="self-hosted ランナーが ${QUEUE_LIMIT_MINUTES} 分以内に ${TARGET_JOB} を取らなかったため、この run を止めます。"
+          echo "::error::$message"
+          echo "$message" >> "$GITHUB_STEP_SUMMARY"
+          # force-cancel は always() を無視するため使わない。caller の通知ジョブを動かす。
+          gh api -X POST "repos/$REPO/actions/runs/$RUN_ID/cancel" \
+            || echo "::error::run のキャンセルに失敗しました。caller の permissions に actions: write が無い可能性があります。"
+          exit 1
+
   deploy:
     needs: verify
     if: >-
@@ -81,7 +137,11 @@ jobs:
       && inputs.deploy-enabled
       && github.event_name == 'push'
       && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    runs-on: ${{ inputs.pawpeline-profile != '' && fromJSON(format('["self-hosted","{0}"]', inputs.pawpeline-profile)) || 'ubuntu-latest' }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
@@ -135,3 +195,47 @@ jobs:
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+
+  deploy-queue-guard:
+    # actions: write をここに書くと、未指定の caller で run 全体が startup_failure になるため、
+    # guard は caller の権限を継承する。
+    needs: verify
+    if: >-
+      needs.verify.result == 'success'
+      && inputs.deploy-enabled
+      && github.event_name == 'push'
+      && github.ref == 'refs/heads/main'
+      && inputs.pawpeline-profile != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Fail when no runner picks up the job
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          TARGET_JOB: deploy
+          QUEUE_LIMIT_MINUTES: ${{ inputs.queue-limit-minutes }}
+        run: |
+          while true; do
+            # reusable workflow 経由のジョブ名は "<caller job> / <TARGET_JOB>" になる。
+            state="$(gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/$RUN_ATTEMPT/jobs?per_page=100" \
+              | jq -r --arg job "$TARGET_JOB" '
+                  [.jobs[] | select(.name == $job or (.name | endswith(" / " + $job))) | .status]
+                  | if length > 0 and all(. == "in_progress" or . == "completed") then "started" else "waiting" end
+                ')" || state=""
+            if [[ "$state" == started ]]; then
+              exit 0
+            fi
+            (( SECONDS < QUEUE_LIMIT_MINUTES * 60 )) || break
+            sleep 15
+          done
+          message="self-hosted ランナーが ${QUEUE_LIMIT_MINUTES} 分以内に ${TARGET_JOB} を取らなかったため、この run を止めます。"
+          echo "::error::$message"
+          echo "$message" >> "$GITHUB_STEP_SUMMARY"
+          # force-cancel は always() を無視するため使わない。caller の通知ジョブを動かす。
+          gh api -X POST "repos/$REPO/actions/runs/$RUN_ID/cancel" \
+            || echo "::error::run のキャンセルに失敗しました。caller の permissions に actions: write が無い可能性があります。"
+          exit 1

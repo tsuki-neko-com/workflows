@@ -94,12 +94,24 @@ gh secret set CLOUDFLARE_ACCOUNT_ID --repo tsuki-neko-com/<repo>
 | `deploy-enabled` | boolean | `true` | `false` なら `deploy` job を実行しない |
 | `working-directory` | string | `"."` | npm コマンドを実行するディレクトリ。Worker がサブディレクトリにあり、かつ root の npm workspaces に含まれていない場合に指定する |
 | `npm-registry-scope` | string | `""` | GitHub Packages で配布している npm scope（例: `@tsuki-neko-com`）。空でなければ npm を `npm.pkg.github.com` に対して認証する |
+| `pawpeline-profile` | string | `""` | self-hosted ランナー用のプロファイルラベル。空なら `ubuntu-latest` で実行する |
+| `timeout-minutes` | number | `360` | `verify` と `deploy` のタイムアウト（分） |
+| `queue-limit-minutes` | number | `15` | self-hosted ランナーの待ち時間上限（分）。guard ジョブのタイムアウトが 60 分のため 55 以下を指定する |
 
 この workflow は `packages: read` を要求します。再利用ワークフローは caller の権限を
 超えられないため、**caller 側で `permissions:` を明示している場合は `packages: read`
 を必ず含めてください**。含めないと job が 1 つも起動せず `startup_failure` になります
 （ログが残らないので原因が分かりにくい）。`permissions:` を書いていない caller は
 既定の token 権限で動くため、追記は不要です。
+
+`pawpeline-profile` を使う caller は次の `permissions:` ブロックが必要です。`actions: write` は guard ジョブが待機上限超過時に run を cancel するために使います。`pawpeline-profile` を使わない caller は変更不要です。
+
+```yaml
+permissions:
+  contents: read
+  packages: read
+  actions: write
+```
 
 `npm-registry-scope` の認証には `secrets.GITHUB_TOKEN` を使うので、追加の secret 登録は
 不要です。
